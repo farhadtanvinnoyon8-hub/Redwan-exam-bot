@@ -1,211 +1,259 @@
-// ==========================================
-// Redwan Method Exam Bot (Cloudflare Worker)
-// ==========================================
-
-const DATA_URL = "https://raw.githubusercontent.com/farhadtanvinnoyon8-hub/Redwan-exam-bot/refs/heads/main/ALL_REDWAN_EXAMS.json";
-
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     const url = new URL(request.url);
 
-    // ওয়েববুক সেটআপ করার রুট: https://your-worker.workers.dev/setup
+    // ১. ওয়েব হুক সেটআপ করার সহজ রাউট (/setup)
     if (url.pathname === "/setup") {
-      const botToken = env.BOT_TOKEN;
-      if (!botToken) return new Response("❌ BOT_TOKEN সেট করা হয়নি! Cloudflare Settings → Variables and Secrets-এ BOT_TOKEN অ্যাড করো।");
+      if (!env.BOT_TOKEN) return new Response("BOT_TOKEN missing in Secrets", { status: 400 });
       const webhookUrl = `${url.origin}/webhook`;
-      const res = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook?url=${webhookUrl}`);
+      const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/setWebhook?url=${encodeURIComponent(webhookUrl)}`);
       const data = await res.json();
-      return new Response(JSON.stringify(data, null, 2), {
-        headers: { "Content-Type": "application/json" }
-      });
+      return new Response(JSON.stringify(data, null, 2), { headers: { "Content-Type": "application/json" } });
     }
 
-    // টেলিগ্রাম থেকে আসা মেসেজ ও বাটন ক্লিক
+    // ২. টেলিগ্রাম ওয়েব হুক হ্যান্ডলার
     if (url.pathname === "/webhook" && request.method === "POST") {
+      const update = await request.json();
       try {
-        const update = await request.json();
-        ctx.waitUntil(handleUpdate(update, env));
-      } catch (e) {
-        console.error("Webhook error:", e);
+        await handleUpdate(update, env);
+      } catch (err) {
+        console.error("Error:", err);
       }
-      return new Response("OK");
+      return new Response("OK", { status: 200 });
     }
 
-    return new Response("Redwan Exam Bot is running! ✅");
+    return new Response("Redwan Exam Bot is running! Visit /setup to connect Telegram webhook.", { status: 200 });
   }
 };
 
-let cachedExams = null;
-async function getExams() {
-  if (cachedExams) return cachedExams;
-  const res = await fetch(DATA_URL);
-  if (!res.ok) throw new Error("ALL_REDWAN_EXAMS.json লোড করা যায়নি!");
-  cachedExams = await res.json();
-  return cachedExams;
+// ===== Telegram API Helpers =====
+async function tg(env, method, payload) {
+  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return res.json();
 }
 
-async function handleUpdate(update, env) {
-  const token = env.BOT_TOKEN;
+async function sendDocument(env, chatId, filename, content, caption = "") {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("caption", caption);
+  form.append("parse_mode", "HTML");
+  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+  form.append("document", blob, filename);
 
+  await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendDocument`, {
+    method: "POST",
+    body: form
+  });
+}
+
+// ===== Account Vault (BOT_KV) =====
+async function getUserVault(env, userId) {
+  const raw = await env.BOT_KV.get(`vault:${userId}`);
+  return raw ? JSON.parse(raw) : { active: null, accounts: {} };
+}
+
+async function saveUserVault(env, userId, vault) {
+  await env.BOT_KV.put(`vault:${userId}`, JSON.stringify(vault));
+}
+
+function normalizeCookie(raw) {
+  const clean = raw.trim();
+  if (clean.includes("session-token=")) return clean;
+  return `__Secure-next-auth.session-token=${clean}`;
+}
+
+// ===== Redwan's Method Live Fetchers =====
+async function fetchSession(cookie) {
+  const res = await fetch("https://www.redwansmethod.com/api/auth/session", {
+    headers: {
+      "Cookie": cookie,
+      "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
+    }
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  return data && data.user ? data : null;
+}
+
+async function fetchRedwanPage(path, cookie) {
+  const res = await fetch(`https://www.redwansmethod.com${path}`, {
+    headers: {
+      "Cookie": cookie,
+      "RSC": "1",
+      "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"
+    }
+  });
+  if (!res.ok) return null;
+  return res.text();
+}
+
+// ===== Main Update Handler =====
+async function handleUpdate(update, env) {
+  // ---- Message Handling ----
   if (update.message) {
     const chatId = update.message.chat.id;
+    const userId = update.message.from.id;
     const text = (update.message.text || "").trim();
 
     if (text === "/start") {
-      await sendMessage(
-        token,
-        chatId,
-        "👋 <b>স্বাগতম! Redwan Exam Bot-এ।</b>\n\nনিচের বাটনে ক্লিক করে অথবা <code>/exams</code> লিখে সব এক্সামের লিস্ট দেখো:",
-        {
-          inline_keyboard: [
-            [{ text: "📚 সব এক্সামের লিস্ট", callback_data: "list_0" }]
-          ]
-        }
-      );
+      await showMainMenu(env, chatId, userId);
       return;
     }
 
-    if (text === "/exams") {
-      await sendExamList(token, chatId, 0);
-      return;
-    }
-  }
+    if (text.startsWith("/cookie")) {
+      const rawCookie = text.replace("/cookie", "").trim();
+      if (!rawCookie) {
+        return tg(env, "sendMessage", {
+          chat_id: chatId,
+          parse_mode: "HTML",
+          text: "🍪 <b>কুকি সেভ করার নিয়ম:</b>\n\n<code>/cookie তোমার_session_token_value</code>\n\n<i>Cookie-Editor থেকে __Secure-next-auth.session-token কপি করে এখানে দাও।</i>"
+        });
+      }
 
-  if (update.callback_query) {
-    const cb = update.callback_query;
-    const chatId = cb.message.chat.id;
-    const messageId = cb.message.message_id;
-    const data = cb.data;
+      await tg(env, "sendMessage", { chat_id: chatId, text: "⏳ অ্যাকাউন্ট ভেরিফাই করা হচ্ছে..." });
+      const cookie = normalizeCookie(rawCookie);
+      const session = await fetchSession(cookie);
 
-    await answerCallback(token, cb.id);
+      if (!session) {
+        return tg(env, "sendMessage", {
+          chat_id: chatId,
+          parse_mode: "HTML",
+          text: "❌ <b>কুকিটি কাজ করছে না বা মেয়াদ শেষ!</b>\nআবার নতুন <code>__Secure-next-auth.session-token</code> কপি করে দাও।"
+        });
+      }
 
-    if (data.startsWith("list_")) {
-      const page = parseInt(data.replace("list_", ""), 10) || 0;
-      await sendExamList(token, chatId, page, messageId);
-      return;
-    }
+      const accId = session.user.email || session.user.id || `acc_${Date.now()}`;
+      const vault = await getUserVault(env, userId);
+      vault.accounts[accId] = {
+        name: session.user.name || "Student",
+        email: session.user.email || "N/A",
+        cookie,
+        expires: session.expires || "Unknown",
+        addedAt: new Date().toISOString()
+      };
+      vault.active = accId;
+      await saveUserVault(env, userId, vault);
 
-    if (data.startsWith("q_")) {
-      const [, examIdxStr, qIdxStr] = data.split("_");
-      await sendQuestion(token, chatId, parseInt(examIdxStr, 10), parseInt(qIdxStr, 10));
-      return;
-    }
-  }
-}
+      // নিরাপত্তা: মেসেজটি ডিলিট করার চেষ্টা (যাতে চ্যাটে কুকি না থাকে)
+      await tg(env, "deleteMessage", { chat_id: chatId, message_id: update.message.message_id });
 
-async function sendExamList(token, chatId, page = 0, editMessageId = null) {
-  let exams;
-  try {
-    exams = await getExams();
-  } catch (e) {
-    await sendMessage(token, chatId, "⚠️ ডেটা ফাইল (`ALL_REDWAN_EXAMS.json`) লোড হয়নি। GitHub-এর ফাইলটি পাবলিক আছে কি না এবং Raw লিংক ঠিক আছে কি না চেক করো।");
-    return;
-  }
-
-  const perPage = 10;
-  const start = page * perPage;
-  const slice = exams.slice(start, start + perPage);
-  const totalPages = Math.ceil(exams.length / perPage);
-
-  const keyboard = slice.map((ex, idx) => {
-    const realIndex = start + idx;
-    const title = ex.slug.replace(/-/g, " ").slice(0, 45);
-    return [{ text: `📝 ${title}`, callback_data: `q_${realIndex}_0` }];
-  });
-
-  const navRow = [];
-  if (page > 0) navRow.push({ text: "⬅️ আগের পেজ", callback_data: `list_${page - 1}` });
-  if (page + 1 < totalPages) navRow.push({ text: "পরের পেজ ➡️", callback_data: `list_${page + 1}` });
-  if (navRow.length > 0) keyboard.push(navRow);
-
-  const text = `📚 <b>মোট এক্সাম:</b> ${exams.length}টি\n📄 <b>পেজ:</b> ${page + 1}/${totalPages}\n\nযে এক্সামটি দেখতে চাও, সেটি সিলেক্ট করো:`;
-
-  if (editMessageId) {
-    await editMessage(token, chatId, editMessageId, text, { inline_keyboard: keyboard });
-  } else {
-    await sendMessage(token, chatId, text, { inline_keyboard: keyboard });
-  }
-}
-
-async function sendQuestion(token, chatId, examIdx, qIdx) {
-  const exams = await getExams();
-  const exam = exams[examIdx];
-  if (!exam || !exam.questions || !exam.questions[qIdx]) {
-    await sendMessage(token, chatId, "❌ প্রশ্নটি পাওয়া যায়নি।");
-    return;
-  }
-
-  const q = exam.questions[qIdx];
-  const totalQ = exam.questions.length;
-
-  let text = `<b>📌 প্রশ্ন ${qIdx + 1}/${totalQ}</b>\n`;
-  text += `<i>(${exam.slug.replace(/-/g, " ").slice(0, 40)})</i>\n\n`;
-  text += `${escapeHtml(q.title)}\n\n`;
-
-  const labels = ["ক", "খ", "গ", "ঘ", "ঙ"];
-  (q.options || []).forEach((opt, i) => {
-    text += `<b>${labels[i] || i + 1}.</b> ${escapeHtml(opt)}\n`;
-  });
-
-  const navRow = [];
-  if (qIdx > 0) navRow.push({ text: "⬅️ আগের প্রশ্ন", callback_data: `q_${examIdx}_${qIdx - 1}` });
-  if (qIdx + 1 < totalQ) navRow.push({ text: "পরের প্রশ্ন ➡️", callback_data: `q_${examIdx}_${qIdx + 1}` });
-
-  const replyMarkup = {
-    inline_keyboard: [
-      navRow,
-      [{ text: "📚 এক্সাম লিস্টে ফিরে যাও", callback_data: "list_0" }]
-    ].filter(r => r.length > 0)
-  };
-
-  if (q.image) {
-    await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+      await tg(env, "sendMessage", {
         chat_id: chatId,
-        photo: q.image,
-        caption: text.slice(0, 1020),
         parse_mode: "HTML",
-        reply_markup: replyMarkup
-      })
-    });
-  } else {
-    await sendMessage(token, chatId, text, replyMarkup);
+        text: `✅ <b>অ্যাকাউন্ট যুক্ত হয়েছে!</b>\n\n👤 <b>নাম:</b> ${session.user.name || "N/A"}\n📧 <b>ইমেইল:</b> ${session.user.email || "N/A"}\n🟢 <b>স্ট্যাটাস:</b> ACTIVE\n\n<i>(নিরাপত্তার জন্য তোমার কুকি মেসেজটি ডিলিট করে দেওয়া হয়েছে।)</i>`
+      });
+      await showMainMenu(env, chatId, userId);
+      return;
+    }
+
+    if (text === "/logout") {
+      const vault = await getUserVault(env, userId);
+      if (vault.active) {
+        delete vault.accounts[vault.active];
+        vault.active = Object.keys(vault.accounts)[0] || null;
+        await saveUserVault(env, userId, vault);
+      }
+      return tg(env, "sendMessage", { chat_id: chatId, text: "✅ অ্যাক্টিভ অ্যাকাউন্ট রিমুভ করা হয়েছে।" });
+    }
+  }
+
+  // ---- Callback Query (Buttons) ----
+  if (update.callback_query) {
+    const cq = update.callback_query;
+    const chatId = cq.message.chat.id;
+    const userId = cq.from.id;
+    const data = cq.data;
+
+    await tg(env, "answerCallbackQuery", { callback_query_id: cq.id });
+
+    if (data === "menu_home") {
+      return showMainMenu(env, chatId, userId);
+    }
+
+    if (data === "menu_profile") {
+      const vault = await getUserVault(env, userId);
+      if (!vault.active) {
+        return tg(env, "sendMessage", { chat_id: chatId, text: "⚠️ কোনো অ্যাকাউন্ট যুক্ত নেই। আগে /cookie দিয়ে অ্যাকাউন্ট অ্যাড করো।" });
+      }
+      const acc = vault.accounts[vault.active];
+      const session = await fetchSession(acc.cookie);
+      const status = session ? "🟢 ACTIVE" : "🔴 EXPIRED (আবার /cookie দাও)";
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        parse_mode: "HTML",
+        text: `👤 <b>অ্যাকাউন্ট প্রোফাইল</b>\n\n<b>নাম:</b> ${acc.name}\n<b>ইমেইল:</b> ${acc.email}\n<b>স্ট্যাটাস:</b> ${status}\n<b>মোট সেভ করা অ্যাকাউন্ট:</b> ${Object.keys(vault.accounts).length}`,
+        reply_markup: {
+          inline_keyboard: [[{ text: "🔙 মেইন মেনু", callback_data: "menu_home" }]]
+        }
+      });
+    }
+
+    if (data === "sync_courses") {
+      const vault = await getUserVault(env, userId);
+      if (!vault.active) {
+        return tg(env, "sendMessage", { chat_id: chatId, text: "⚠️ আগে /cookie দিয়ে অ্যাকাউন্ট যুক্ত করো।" });
+      }
+      const acc = vault.accounts[vault.active];
+      await tg(env, "sendMessage", { chat_id: chatId, text: "🔄 redwansmethod.com থেকে কোর্স ও এক্সাম চেক করা হচ্ছে..." });
+      const raw = await fetchRedwanPage("/courses", acc.cookie);
+      if (!raw) {
+        return tg(env, "sendMessage", { chat_id: chatId, text: "❌ কোর্স পেজ লোড করা যায়নি। কুকিটি এক্সপায়ার হতে পারে।" });
+      }
+      await sendDocument(env, chatId, "redwan_courses_raw.txt", raw, "📚 লাইভ কোর্স পেজ ডেটা (RSC Snapshot)");
+      return;
+    }
+
+    if (data === "sync_exams") {
+      const vault = await getUserVault(env, userId);
+      if (!vault.active) {
+        return tg(env, "sendMessage", { chat_id: chatId, text: "⚠️ আগে /cookie দিয়ে অ্যাকাউন্ট যুক্ত করো।" });
+      }
+      const acc = vault.accounts[vault.active];
+      await tg(env, "sendMessage", { chat_id: chatId, text: "🔄 লাইভ এক্সাম লিস্ট চেক করা হচ্ছে..." });
+      const raw = await fetchRedwanPage("/exams", acc.cookie);
+      if (!raw) {
+        return tg(env, "sendMessage", { chat_id: chatId, text: "❌ এক্সাম পেজ লোড করা যায়নি। কুকিটি এক্সপায়ার হতে পারে।" });
+      }
+      await sendDocument(env, chatId, "redwan_exams_raw.txt", raw, "📝 লাইভ এক্সাম পেজ ডেটা (RSC Snapshot)");
+      return;
+    }
+
+    if (data === "menu_add_cookie") {
+      return tg(env, "sendMessage", {
+        chat_id: chatId,
+        parse_mode: "HTML",
+        text: "🍪 <b>নতুন অ্যাকাউন্ট অ্যাড করতে নিচের মতো লিখে পাঠাও:</b>\n\n<code>/cookie তোমার_session_token_value</code>"
+      });
+    }
   }
 }
 
-function escapeHtml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
+async function showMainMenu(env, chatId, userId) {
+  const vault = await getUserVault(env, userId);
+  const acc = vault.active ? vault.accounts[vault.active] : null;
+  const header = acc
+    ? `🟢 <b>অ্যাক্টিভ অ্যাকাউন্ট:</b> ${acc.name} (${acc.email})`
+    : `⚪ <b>কোনো অ্যাকাউন্ট যুক্ত নেই</b>\nশুরু করতে <code>/cookie</code> দিয়ে সেশন টোকেন অ্যাড করো।`;
 
-async function sendMessage(token, chatId, text, replyMarkup = null) {
-  const payload = { chat_id: chatId, text, parse_mode: "HTML" };
-  if (replyMarkup) payload.reply_markup = replyMarkup;
-  await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
-}
-
-async function editMessage(token, chatId, messageId, text, replyMarkup = null) {
-  const payload = { chat_id: chatId, message_id: messageId, text, parse_mode: "HTML" };
-  if (replyMarkup) payload.reply_markup = replyMarkup;
-  await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
-}
-
-async function answerCallback(token, callbackQueryId) {
-  await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ callback_query_id: callbackQueryId })
+  await tg(env, "sendMessage", {
+    chat_id: chatId,
+    parse_mode: "HTML",
+    text: `🎓 <b>Redwan's Method Bot — Account Vault</b>\n\n${header}`,
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "📚 Live Courses", callback_data: "sync_courses" },
+          { text: "📝 Live Exams", callback_data: "sync_exams" }
+        ],
+        [
+          { text: "👤 Profile & Status", callback_data: "menu_profile" },
+          { text: "➕ Add / Switch Cookie", callback_data: "menu_add_cookie" }
+        ]
+      ]
+    }
   });
 }
