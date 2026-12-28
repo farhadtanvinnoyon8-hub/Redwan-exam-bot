@@ -1,5 +1,6 @@
 /**
- * Redwan's Method Exam Bot — Multi-Account Vault, All-Pages Sync, Debug & Exact Solve Sheet Exporter
+ * Redwan's Method Exam Bot — Direct /login (Gmail + Pass), Multi-Account Vault,
+ * All-Pages Sync, Debug & Exact Solve Sheet Exporter
  * Environment Variables / Secrets required:
  *   - BOT_TOKEN (Secret): Telegram Bot Token from @BotFather
  *   - BOT_KV (KV Namespace Binding): Cloudflare KV namespace
@@ -174,12 +175,76 @@ async function handleMessage(msg, env) {
     );
   }
 
-  /* ---- ADMIN: ADD / SAVE ACCOUNT COOKIE ---- */
+  /* ---- ADMIN: DIRECT GMAIL + PASSWORD LOGIN ---- */
+  if (text.startsWith("/login") && admin) {
+    const raw = text.replace(/^\/login\s*/i, "").trim();
+    await tgApi(env.BOT_TOKEN, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
+
+    // Format: /login email | password  OR  /login email password
+    let email = "";
+    let password = "";
+    if (raw.includes("|")) {
+      const parts = raw.split("|");
+      email = parts[0].trim();
+      password = parts.slice(1).join("|").trim();
+    } else {
+      const parts = raw.split(/\s+/);
+      email = parts[0]?.trim() || "";
+      password = parts.slice(1).join(" ").trim();
+    }
+
+    if (!email || !password) {
+      return sendMessage(
+        env.BOT_TOKEN,
+        chatId,
+        "❌ সঠিক ফরম্যাটে দাও:\n<code>/login your@gmail.com | yourpassword</code>"
+      );
+    }
+
+    const statusMsg = await sendMessage(env.BOT_TOKEN, chatId, "⏳ লগইন করা হচ্ছে... একটু অপেক্ষা করো।");
+
+    try {
+      const sessionCookie = await loginWithCredentials(email, password);
+      const test = await fetchProfileAndTest(sessionCookie);
+
+      const accounts = await getAccounts(env);
+      const accId = "acc_" + Date.now().toString(36);
+      const newAcc = {
+        id: accId,
+        name: test.name && test.name !== "Student" ? test.name : email.split("@")[0],
+        email,
+        cookie: sessionCookie,
+        status: "ACTIVE",
+        addedAt: Date.now(),
+      };
+      accounts.push(newAcc);
+      await saveAccounts(accounts, env);
+      await env.BOT_KV.put("rm_active_acc", accId);
+
+      await editMessage(env.BOT_TOKEN, chatId, statusMsg.result.message_id, "✅ লগইন সফল! সব কোর্স ও এক্সাম (সব পেজ) লোড হচ্ছে...");
+      const cache = await fetchAndCacheExams(newAcc, env);
+      return editMessage(
+        env.BOT_TOKEN,
+        chatId,
+        statusMsg.result.message_id,
+        buildPortalText(newAcc, cache),
+        { reply_markup: buildPortalKeyboard(cache, true) }
+      );
+    } catch (e) {
+      return editMessage(
+        env.BOT_TOKEN,
+        chatId,
+        statusMsg.result.message_id,
+        `❌ লগইন ব্যর্থ হয়েছে: ${escapeHtml(e.message)}`
+      );
+    }
+  }
+
+  /* ---- ADMIN: ADD / SAVE ACCOUNT COOKIE (BACKUP) ---- */
   if (text.startsWith("/cookie") && admin) {
     const raw = text.replace(/^\/cookie\s*/i, "").trim();
     await tgApi(env.BOT_TOKEN, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
 
-    // Format: /cookie <token>  OR  /cookie <label> | <token>
     let label = "";
     let cookieVal = raw;
     if (raw.includes("|")) {
@@ -272,7 +337,7 @@ async function handleMessage(msg, env) {
         env.BOT_TOKEN,
         chatId,
         admin
-          ? `🎓 <b>Redwan's Method Exam Portal</b>\n\nকোনো অ্যাকাউন্ট সেভ করা নেই।\nকুকি যোগ করতে লিখো:\n<code>/cookie তোমার_নাম | সেশন_টোকেন</code>`
+          ? `🎓 <b>Redwan's Method Exam Portal</b>\n\nকোনো অ্যাকাউন্ট সেভ করা নেই।\nলগইন করতে লিখো:\n<code>/login your@gmail.com | yourpassword</code>`
           : `⚠️ এখনো কোনো অ্যাকাউন্ট যুক্ত করা হয়নি। @${ADMIN_USERNAME}-কে জানাও।`
       );
     }
@@ -320,7 +385,6 @@ async function handleCallback(cq, env) {
   const userId = String(cq.from.id);
   const admin = await isAdmin(userId, env);
 
-  // Admin Approval
   if (data.startsWith("approve:") || data.startsWith("reject:")) {
     if (!admin) return answerCallback(env.BOT_TOKEN, cq.id, "শুধু অ্যাডমিন এটি করতে পারবে!", true);
     const targetId = data.split(":")[1];
@@ -342,7 +406,6 @@ async function handleCallback(cq, env) {
     return answerCallback(env.BOT_TOKEN, cq.id, `এক্সেস নিতে @${ADMIN_USERNAME}-কে মেসেজ দাও!`, true);
   }
 
-  // HOME (Portal View)
   if (data === "home") {
     const acc = await getActiveAccount(env);
     const cache = acc ? await getExamCache(acc.id, env) : null;
@@ -353,7 +416,6 @@ async function handleCallback(cq, env) {
     });
   }
 
-  // PROFILE CARD
   if (data === "profile") {
     const acc = await getActiveAccount(env);
     const cache = acc ? await getExamCache(acc.id, env) : null;
@@ -373,15 +435,10 @@ async function handleCallback(cq, env) {
         `<b>Courses:</b> ${String(totalCourses).padStart(2, "0")}\n` +
         `<b>Total Exams:</b> ${totalExams} (Live: ${liveExams})\n` +
         `<b>Status:</b> 🟢 ${acc.status || "ACTIVE"}</blockquote>`,
-      {
-        reply_markup: {
-          inline_keyboard: [[{ text: "« Back", callback_data: "home" }]],
-        },
-      }
+      { reply_markup: { inline_keyboard: [[{ text: "« Back", callback_data: "home" }]] } }
     );
   }
 
-  // REFRESH / SYNC ALL PAGES
   if (data === "refresh") {
     const acc = await getActiveAccount(env);
     if (!acc) return answerCallback(env.BOT_TOKEN, cq.id, "অ্যাকাউন্ট নেই!", true);
@@ -397,13 +454,12 @@ async function handleCallback(cq, env) {
         env.BOT_TOKEN,
         chatId,
         msgId,
-        `❌ সিঙ্ক ব্যর্থ হয়েছে: ${escapeHtml(e.message)}\nকুকির মেয়াদ শেষ হলে নতুন <code>/cookie</code> দাও।`,
+        `❌ সিঙ্ক ব্যর্থ হয়েছে: ${escapeHtml(e.message)}\nসেশনের মেয়াদ শেষ হলে আবার <code>/login</code> দাও।`,
         { reply_markup: { inline_keyboard: [[{ text: "« Back", callback_data: "home" }]] } }
       );
     }
   }
 
-  // ACCOUNTS / SWITCH
   if (data === "accounts") {
     if (!admin) return answerCallback(env.BOT_TOKEN, cq.id, "শুধু অ্যাডমিন অ্যাকাউন্ট সুইচ করতে পারবে!", true);
     const accounts = await getAccounts(env);
@@ -411,10 +467,7 @@ async function handleCallback(cq, env) {
     await answerCallback(env.BOT_TOKEN, cq.id);
 
     const kb = accounts.map((a) => [
-      {
-        text: `${a.id === activeId ? "🟢" : "⚪"} ${cleanText(a.name, 26)}`,
-        callback_data: `sw:${a.id}`,
-      },
+      { text: `${a.id === activeId ? "🟢" : "⚪"} ${cleanText(a.name, 26)}`, callback_data: `sw:${a.id}` },
       { text: "🗑️", callback_data: `delacc:${a.id}` },
     ]);
     kb.push([{ text: "« Back", callback_data: "home" }]);
@@ -423,7 +476,7 @@ async function handleCallback(cq, env) {
       env.BOT_TOKEN,
       chatId,
       msgId,
-      `👥 <b>Accounts / Switch</b>\n\nমোট সেভ করা অ্যাকাউন্ট: <b>${accounts.length}টি</b>\nনতুন অ্যাকাউন্ট যোগ করতে লিখো:\n<code>/cookie নাম | session_token</code>`,
+      `👥 <b>Accounts / Switch</b>\n\nমোট সেভ করা অ্যাকাউন্ট: <b>${accounts.length}টি</b>\nনতুন অ্যাকাউন্ট যোগ করতে লিখো:\n<code>/login your@gmail.com | yourpassword</code>`,
       { reply_markup: { inline_keyboard: kb } }
     );
   }
@@ -452,7 +505,6 @@ async function handleCallback(cq, env) {
     });
   }
 
-  // COURSE -> EXAMS LIST (PAGINATED)
   if (data.startsWith("crs:")) {
     const [, cIdxStr, pStr] = data.split(":");
     const cIdx = parseInt(cIdxStr, 10);
@@ -492,7 +544,6 @@ async function handleCallback(cq, env) {
     );
   }
 
-  // DIRECT DOWNLOAD IN EXAM_WITH_ANSWERS.PDF FORMAT
   if (data.startsWith("ex:")) {
     const examId = data.slice(3);
     const acc = await getActiveAccount(env);
@@ -522,7 +573,7 @@ async function handleCallback(cq, env) {
         env.BOT_TOKEN,
         chatId,
         `❌ ডাউনলোড করা যায়নি: ${escapeHtml(err.message)}\n` +
-          (admin ? "কুকি এক্সপায়ার হলে নতুন <code>/cookie</code> দাও।" : `@${ADMIN_USERNAME}-কে জানাও।`)
+          (admin ? "সেশন শেষ হলে আবার <code>/login</code> দাও।" : `@${ADMIN_USERNAME}-কে জানাও।`)
       );
     }
   }
@@ -566,8 +617,69 @@ function buildPortalKeyboard(cache, isAdminUser) {
 }
 
 /* ===========================
-   SCRAPERS (ALL PAGES LOOP!)
+   LOGIN & SCRAPERS
 =========================== */
+async function loginWithCredentials(email, password) {
+  // 1. Get CSRF token & cookie from NextAuth
+  const csrfRes = await fetch(`${SITE_ORIGIN}/api/auth/csrf`, {
+    headers: { "User-Agent": "Mozilla/5.0" },
+  });
+  if (!csrfRes.ok) throw new Error(`CSRF HTTP ${csrfRes.status}`);
+
+  const csrfCookies = getSetCookies(csrfRes);
+  const csrfData = await csrfRes.json().catch(() => ({}));
+  const csrfToken = csrfData.csrfToken;
+  if (!csrfToken) throw new Error("সাইট থেকে CSRF Token পাওয়া যায়নি।");
+
+  const cookieHeader = csrfCookies.map((c) => c.split(";")[0]).join("; ");
+
+  // 2. Submit credentials
+  const form = new URLSearchParams();
+  form.set("csrfToken", csrfToken);
+  form.set("email", email);
+  form.set("identifier", email);
+  form.set("username", email);
+  form.set("password", password);
+  form.set("callbackUrl", `${SITE_ORIGIN}/exams`);
+  form.set("json", "true");
+
+  const loginRes = await fetch(`${SITE_ORIGIN}/api/auth/callback/credentials`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Cookie: cookieHeader,
+      "User-Agent": "Mozilla/5.0",
+    },
+    body: form.toString(),
+  });
+
+  const setCookies = getSetCookies(loginRes);
+  const allCookies = [...csrfCookies, ...setCookies];
+
+  for (const c of allCookies) {
+    const m =
+      c.match(/__Secure-next-auth\.session-token=([^;]+)/) ||
+      c.match(/next-auth\.session-token=([^;]+)/);
+    if (m && m[1]) return m[1];
+  }
+
+  const bodyText = await loginRes.text().catch(() => "");
+  const loc = loginRes.headers.get("location") || "";
+  if (loc.includes("error=") || bodyText.includes("error")) {
+    throw new Error("ইমেইল বা পাসওয়ার্ড ভুল, অথবা সাইটটি ভিন্ন লগইন API ব্যবহার করে।");
+  }
+  throw new Error(`লগইন কুকি পাওয়া যায়নি (HTTP ${loginRes.status})।`);
+}
+
+function getSetCookies(res) {
+  if (typeof res.headers.getSetCookie === "function") {
+    return res.headers.getSetCookie();
+  }
+  const single = res.headers.get("set-cookie");
+  return single ? [single] : [];
+}
+
 async function fetchProfileAndTest(cookie) {
   try {
     const res = await fetch(`${SITE_ORIGIN}/exams`, {
