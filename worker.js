@@ -1,5 +1,5 @@
 /**
- * Redwan's Method Exam Bot — Multi-Account Vault & Exact Solve Sheet Exporter
+ * Redwan's Method Exam Bot — Multi-Account Vault, All-Pages Sync, Debug & Exact Solve Sheet Exporter
  * Environment Variables / Secrets required:
  *   - BOT_TOKEN (Secret): Telegram Bot Token from @BotFather
  *   - BOT_KV (KV Namespace Binding): Cloudflare KV namespace
@@ -24,7 +24,26 @@ export default {
       });
     }
 
-    // 2. Telegram Webhook
+    // 2. Debug Endpoint: https://<your-worker>.workers.dev/debug
+    if (url.pathname === "/debug") {
+      const acc = await getActiveAccount(env);
+      if (!acc) return new Response("No active account saved in KV!");
+      const res = await fetch(`${SITE_ORIGIN}/exams`, {
+        headers: {
+          Cookie: `__Secure-next-auth.session-token=${acc.cookie}`,
+          "User-Agent": "Mozilla/5.0",
+          RSC: "1",
+        },
+      });
+      const text = await res.text();
+      return new Response(
+        `Account: ${acc.name} (${acc.id})\nStatus: ${res.status}\nLength: ${text.length}\n\n` +
+          text.slice(0, 2500),
+        { headers: { "content-type": "text/plain; charset=utf-8" } }
+      );
+    }
+
+    // 3. Telegram Webhook
     if (url.pathname === "/webhook" && request.method === "POST") {
       try {
         const update = await request.json();
