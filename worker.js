@@ -1,6 +1,6 @@
 /**
- * Redwan's Method Exam Bot — Direct /login (Gmail + Pass), Multi-Account Vault,
- * All-Pages Sync, Debug & Exact Solve Sheet Exporter
+ * Redwan's Method Exam Bot — Direct /login (Gmail + Pass) with Detailed Error Debug,
+ * Multi-Account Vault, All-Pages Sync, Debug & Exact Solve Sheet Exporter
  * Environment Variables / Secrets required:
  *   - BOT_TOKEN (Secret): Telegram Bot Token from @BotFather
  *   - BOT_KV (KV Namespace Binding): Cloudflare KV namespace
@@ -235,7 +235,7 @@ async function handleMessage(msg, env) {
         env.BOT_TOKEN,
         chatId,
         statusMsg.result.message_id,
-        `❌ লগইন ব্যর্থ হয়েছে: ${escapeHtml(e.message)}`
+        `❌ লগইন ব্যর্থ হয়েছে:\n<code>${escapeHtml(e.message)}</code>`
       );
     }
   }
@@ -667,9 +667,11 @@ async function loginWithCredentials(email, password) {
   const bodyText = await loginRes.text().catch(() => "");
   const loc = loginRes.headers.get("location") || "";
   if (loc.includes("error=") || bodyText.includes("error")) {
-    throw new Error("ইমেইল বা পাসওয়ার্ড ভুল, অথবা সাইটটি ভিন্ন লগইন API ব্যবহার করে।");
+    throw new Error(
+      `HTTP ${loginRes.status}\nLoc: ${loc}\nBody: ${bodyText.slice(0, 300)}`
+    );
   }
-  throw new Error(`লগইন কুকি পাওয়া যায়নি (HTTP ${loginRes.status})।`);
+  throw new Error(`লগইন কুকি পাওয়া যায়নি (HTTP ${loginRes.status})\nLoc: ${loc}\nBody: ${bodyText.slice(0, 200)}`);
 }
 
 function getSetCookies(res) {
